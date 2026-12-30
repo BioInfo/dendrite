@@ -1,15 +1,15 @@
 # Dendrite
 
-Faster serving for [kev](https://github.com/jaredpalmer/kev) decision models on hybrid Qwen3.5 backbones.
+Dendrite makes [kev](https://github.com/jaredpalmer/kev) decision models answer faster when you ask a lot of questions about one document, or when the document keeps growing. It's for people who serve kev on a CUDA GPU with a hybrid Qwen3.5 backbone.
 
-A kev request is one document (the state) and a set of yes/no, multiple-choice or rating questions about it. Kev runs the state once, then one branch per question on top of the cached state. Dendrite changes two things about how that works:
+A kev request is one document (the state) and a set of yes/no, multiple-choice or rating questions about it. Kev runs the state once, then one branch per question on top of the cached state. Dendrite changes both steps:
 
 - **Question branches share one copy of the state.** Kev copies the state's attention cache once per question. `dendrite.fork` keeps a single copy and runs every branch against it with cascade attention, so branch time stops growing with the length of the document.
-- **A state that grows is not re-run.** Kev's server reuses a state only when it repeats exactly. A case history, an agent trajectory or any document that gets appended to misses every time and pays for the whole state again. `dendrite.extend` continues a cached state with only the new tokens, and the result is bit-identical to running the whole state from scratch. `dendrite.serve` wires that into kev's server.
+- **A growing state runs only its new tokens.** Kev's server reuses a state only when it repeats exactly. A case history, an agent trajectory or any document that gets appended to misses every time and pays for the whole state again. `dendrite.extend` continues a cached state with only the new tokens, and the result is bit-identical to running the whole state from scratch. `dendrite.serve` wires that into kev's server.
 
-Kev is not modified. Dendrite patches it at runtime and every answer is checked against kev's own path.
+Your kev checkout isn't changed. Dendrite patches kev at runtime, and the test scripts in `gates/` check its answers against kev's own path.
 
-**Status: experimental.** Everything below was measured on one machine (an NVIDIA DGX Spark, GB10) with one model (Kev-9B). Nothing has been tested on another GPU yet.
+**Status: experimental.** I've only measured it on one machine (an NVIDIA DGX Spark, GB10) with one model (Kev-9B).
 
 ## Results
 
@@ -24,7 +24,7 @@ Kev-9B (`jaredpalmer/kev-9b@db029f0`), bf16, kev's fused kernels, on a GB10 that
 | 8,192 | 5,814 ms | 589 ms | 9.9x |
 | 16,384 | 7,116 ms | 615 ms | 11.6x |
 
-Fork is exact up to floating-point reassociation, not bit-exact. Its gate requires every answer's argmax to agree with kev and every probability to stay within twice kev's own bf16-versus-fp32 difference. It passes with little room: max |dp| 0.0086 against a tolerance of 0.0096, 0 flips in 48 questions. The gate's selftest breaks the attention merge on purpose and the gate catches it (max |dp| 0.28, 2 flips). Fork holds more memory than kev's default path, 3.6 GiB against 0.8 GiB at 16k x 64, because kev runs its branches in small chunks. Kev with the chunking lifted runs out of memory at 8k x 64.
+Fork adds the same numbers in a different order, so its answers can differ from kev's by a rounding error. Its gate requires every answer's argmax to agree with kev and every probability to stay within twice kev's own bf16-versus-fp32 difference. It passes with little room: max |dp| 0.0086 against a tolerance of 0.0096, 0 flips in 48 questions. The gate's selftest breaks the attention merge on purpose and the gate catches it (max |dp| 0.28, 2 flips). Fork holds more memory than kev's default path, 3.6 GiB against 0.8 GiB at 16k x 64, because kev runs its branches in small chunks. Kev with the chunking lifted runs out of memory at 8k x 64.
 
 **Growing states** (`dendrite.extend`, appends to a 16k-token state; a full state pass takes 5,701 ms):
 
@@ -35,17 +35,17 @@ Fork is exact up to floating-point reassociation, not bit-exact. Its gate requir
 | 1,008 | 464 ms | 12x |
 | 4,421 | 1,569 ms | 3.6x |
 
-Every cache tensor and every answer probability is bit-identical to a full state pass, in 10 of 10 cases: paragraph appends, a chain of four appends, and token-level splits at every offset class. The gate's three planted faults (DeltaNet state not advanced, no query padding, no GEMM padding) all fail it. On 218 real paragraph appends, 100% continued a stored checkpoint.
+Every cache tensor and every answer probability is bit-identical to a full state pass, in 10 of 10 cases: paragraph appends, a chain of four appends, and token-level splits at every offset class. I broke the code on purpose in three ways (DeltaNet state not advanced, no query padding, no GEMM padding), and the gate caught all three. On 218 real paragraph appends, 100% continued a stored checkpoint.
 
 **Serving** (`dendrite.serve`, kev's server defaults: bf16, fused kernels, CUDA graphs): a session of 15 requests on one growing document plus one batch of six, each answer compared with kev answering the same request cold. All answers are bit-identical. Requests that grew a 6k-16k-token state took a median 1.44 s against kev's 3.58 s with 16 questions each. Most of the remaining time is kev's own question branches, because the server does not use `dendrite.fork` yet. Over HTTP, a 35k-token document took 13.1 s cold (first request, warmup included) and 0.54 s after one paragraph was appended.
 
 ## How the exact reuse works
 
-A kev state is a token sequence, so a new state that starts with a cached state's tokens can continue from it: attention layers append the new keys and values, and the Gated DeltaNet layers carry their convolution window and recurrent state forward. Getting the same bits as a full pass took three more things, each found by comparing layer by layer:
+A kev state is a token sequence, so a new state that starts with a cached state's tokens can continue from it: attention layers append the new keys and values, and the Gated DeltaNet layers carry their convolution window and recurrent state forward. To get the same bits as a full pass, Dendrite also handles these:
 
 1. **64-token alignment.** The chunked delta-rule kernel works in blocks of 64, so a continuation has to start on a multiple of 64. Dendrite keeps a checkpoint at the last 64-aligned point at least 8 tokens before the state's end, which also absorbs the tokenizer re-merging tokens at the join.
 2. **Query padding.** With few query rows, flash attention switches to a split-KV schedule that sums in a different order. Extension passes pad their queries with zero rows to at least 512.
-3. **GEMM row padding.** cuBLAS picks a different algorithm for some row counts. Which counts depends only on the weight shape, so `extend.install()` measures the exact row counts per projection shape when the model loads (about 30 s on Kev-9B) and pads inputs to the next one. The calibration belongs to the GPU and library versions it ran on.
+3. **GEMM row padding.** cuBLAS picks a different algorithm for some row counts. The counts depend only on the weight shape, so `extend.install()` measures them for each projection shape when the model loads (about 30 s on Kev-9B) and pads inputs to the next one. They only hold for the GPU and library versions they were measured on.
 
 ## Limits
 
@@ -101,7 +101,7 @@ probs = fork.fork_probs(model, grown, prefix)  # every question, on one shared c
 
 ## Gates
 
-Each gate needs a CUDA GPU and downloads the model on first run. Run them under the memory guard on a unified-memory GPU, where an allocation overrun can take down the whole machine instead of raising:
+Each gate needs a CUDA GPU and downloads the model on first run. Run them under the memory guard on a unified-memory GPU, where running out of memory can take down the whole machine instead of raising an error:
 
 ```bash
 export DENDRITE_GPU_CAP_GIB=40                 # torch allocator cap
@@ -112,12 +112,12 @@ python -m dendrite.memguard --floor 8 -- python gates/serve_gate.py --run jaredp
 python gates/bench.py --run jaredpalmer/kev-9b --fused --arms kev,fork
 ```
 
-`memguard` kills the command's process tree when free host memory falls below `--floor` GiB. `python -m dendrite.memguard --selftest` checks both directions without a GPU. The benchmark text is kev's own documentation, read from the kev checkout (`KEV_DOCS` overrides the path).
+`memguard` kills the command's process tree when free host memory falls below `--floor` GiB. It reads `/proc`, so it needs Linux. `python -m dendrite.memguard --selftest` checks that it kills when it should and leaves other commands alone, without a GPU. The benchmark text is kev's own documentation, read from the kev checkout (`KEV_DOCS` overrides the path).
 
 ## The Rust engine
 
-Until October 2026 this repository held a Rust inference engine with a copy-on-write paged KV cache and tree search. It is kept as the [`rust-engine`](../../tree/rust-engine) branch and the `rust-engine-final` tag. Its README compared fork latency against vLLM and SGLang recomputing a shared prefix. That comparison was wrong, because both engines reuse prefix KV blocks, and it was withdrawn on 2026-10-24.
+Until October 2026 this repository held a Rust inference engine with a copy-on-write paged KV cache and tree search. It is kept as the [`rust-engine`](../../tree/rust-engine) branch and the `rust-engine-final` tag. Its README compared fork latency against vLLM and SGLang recomputing a shared prefix. Both engines reuse prefix KV blocks, so I withdrew the comparison on 2026-10-24.
 
 ## License
 
-MIT. Kev is Apache-2.0, by Jared Palmer.
+[MIT](LICENSE). Kev is Apache-2.0, by Jared Palmer.

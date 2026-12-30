@@ -17,6 +17,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `dendrite.memguard`: host-memory watchdog that kills a command's process tree below a free-memory floor, with `--selftest`. `dendrite.gpucap`: torch allocator cap from `DENDRITE_GPU_CAP_GIB`.
 - `gates/`: fork, extend and serve correctness gates, each with planted-fault controls, and the branch benchmark. `results/`: the Kev-9B measurements behind the README.
 
+### Fixed
+
+- `dendrite.memguard` started the command and then crashed when it couldn't read free memory, which left the command running with no guard. It now checks first.
+- `dendrite.memguard` stopped at the first process it wasn't allowed to kill. It now kills the rest and returns 1.
+- The build needs setuptools 77 or later, the first version that accepts `license = "MIT"`.
+
 ### Removed
 
 - The Rust workspace (`crates/`, Cargo files, Rust CI) from `main`. CI now lints the package and runs the memguard selftest.
